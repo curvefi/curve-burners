@@ -155,7 +155,7 @@
             <thead>
               <tr>
                 <th>Token</th>
-                <th class="num">Sold</th><th class="num">Paid</th><th class="num">Avg price (#fills)</th>
+                <th class="num">Sold</th><th class="num">Received</th><th class="num">Avg price (#fills)</th>
                 <th class="num live">Available</th>
               </tr>
             </thead>
@@ -188,7 +188,7 @@
           <table>
             <thead>
               <tr>
-                <th>Time</th><th>Token</th><th class="num">Sold</th><th class="num">Paid</th>
+                <th>Time</th><th>Token</th><th class="num">Sold</th><th class="num">Received</th>
                 <th class="num">Price</th><th>Filler</th><th>Tx / order</th>
               </tr>
             </thead>
@@ -253,8 +253,8 @@
     <footer>
       <p class="subtle">
         History is rebuilt from <code>LotStaged</code>/<code>Taken</code> logs of the burner via
-        <code>eth_getLogs</code> (once per week view, cached for past weeks); the current week also reads live state with
-        <code>eth_call</code>. The configuration panel loads when opened, the staging scan on its Load button. Link to a view: <code>#network/YYYY-MM-DD</code> (epoch week start).
+        <code>eth_getLogs</code> (kept in this browser: a past week is scanned once, the current week from the last scanned block); the current week also reads live state with
+        <code>eth_call</code> bundled through Multicall3. Keyless endpoints stand in for each other when one times out. The configuration panel loads when opened, the staging scan on its Load button. Link to a view: <code>#network/YYYY-MM-DD</code> (epoch week start).
       </p>
     </footer>
 
@@ -280,6 +280,10 @@
             ["FORWARD", 6 * 86400, 7 * 86400, 8],
           ],
         },
+        // Multicall3: eth_calls go out as aggregate3 bundles of `chunk` calls (one request
+        // instead of a JSON-RPC batch the public endpoints throttle or answer in part).
+        multicall: { address: "0xcA11bde05977b3631167028862bE2a173976CA11", chunk: 150 },
+        rpcTimeout: 20000, // ms before a request is given up and the next endpoint is tried
         // RPC URL templates per provider; `${key}` is replaced with the stored key.
         providers: {
           drpc: {
@@ -316,6 +320,7 @@
             name: "Polygon",
             chainId: 137,
             rpc: "https://polygon-bor-rpc.publicnode.com", // polygon-rpc.com answers 403 as of 2026-10-31
+            fallback: ["https://polygon.drpc.org"], // tried when the endpoints above time out or refuse
             logsRpc: "https://polygon.gateway.tenderly.co",
             explorer: "https://polygonscan.com",
             cow: "polygon", // CoW orderbook chain slug; null = native take only
@@ -345,6 +350,7 @@
             name: "Fraxtal",
             chainId: 252,
             rpc: "https://rpc.frax.com",
+            fallback: ["https://fraxtal.drpc.org", "https://fraxtal-rpc.publicnode.com"], // tried when the endpoints above time out or refuse
             explorer: "https://fraxscan.com",
             cow: null, // registry is empty: native take only (AuctionTaker)
             since: 1792713600, // burner deployed 2026-10-23
@@ -370,6 +376,7 @@
             name: "Ethereum",
             chainId: 1,
             rpc: "https://ethereum-rpc.publicnode.com",
+            fallback: ["https://eth.drpc.org"], // tried when the endpoints above time out or refuse
             logsRpc: "https://gateway.tenderly.co/public/mainnet",
             explorer: "https://etherscan.io",
             cow: "mainnet",
@@ -396,6 +403,7 @@
             name: "Gnosis",
             chainId: 100,
             rpc: "https://gnosis-rpc.publicnode.com",
+            fallback: ["https://gnosis.drpc.org"], // tried when the endpoints above time out or refuse
             logsRpc: "https://rpc.gnosischain.com",
             explorer: "https://gnosisscan.io",
             cow: "xdai",
@@ -424,12 +432,14 @@
             name: "Arbitrum",
             chainId: 42161,
             rpc: "https://arbitrum-one-rpc.publicnode.com",
+            fallback: ["https://arbitrum.drpc.org"], // tried when the endpoints above time out or refuse
             logsRpc: "https://arb1.arbitrum.io/rpc",
             explorer: "https://arbiscan.io",
             cow: "arbitrum_one",
             cowExplorer: "arb1", // explorer.cow.fi path, when it differs from the orderbook slug
             since: 1794268800, // burner deployed 2026-11-10 (FeeCollector still points to the previous burner)
             logsRange: 1000000, // a week is ~2.4M blocks; arb1.arbitrum.io serves it in three requests (publicnode: archive token)
+            logsPerTopic: true, // arb1 allows only 100k blocks when a topic position lists several values
             blockTime: 0.25,
             target: { address: "0x498Bf2B1e120FeD3ad3D42EA2165E9b73f99C1e5", symbol: "crvUSD", decimals: 18 },
             contracts: {
@@ -449,6 +459,7 @@
             name: "Base",
             chainId: 8453,
             rpc: "https://base-rpc.publicnode.com",
+            fallback: ["https://base.drpc.org", "https://mainnet.base.org"], // tried when the endpoints above time out or refuse
             explorer: "https://basescan.org",
             cow: "base",
             cowExplorer: "base", // explorer.cow.fi path, when it differs from the orderbook slug
@@ -501,6 +512,8 @@
         // AdapterRegistry
         get_adapters: "0x0d6b180c", // get_adapters() -> address[]
         get_adapter: "0x388b17d2", // get_adapter(address) -> (address executor, bool active)
+        // Multicall3
+        aggregate3: "0x82ad56cb", // aggregate3((address target, bool allowFailure, bytes callData)[]) -> (bool success, bytes returnData)[]
       };
 
       // Event topics (keccak256 of the Vyper event signatures in auction/dutch_auction.vy)
@@ -567,16 +580,47 @@
       // ---------------------------------------------------------------------
       // JSON-RPC: batched requests with per-request results {ok, value|error}
       // ---------------------------------------------------------------------
+      // The keyless endpoints of a network stand in for each other: a request that times
+      // out or is refused (429, 5xx, no answer) goes to the next one, and the endpoint
+      // that failed is tried last for a minute. Keyed and custom URLs have no stand-in.
+      const ALTERNATES = {};
+      for (const net of CONFIG.networks) {
+        const all = [...new Set([net.rpc, net.logsRpc, ...(net.fallback || [])].filter(Boolean))];
+        for (const url of all) ALTERNATES[url] = all.filter((x) => x !== url);
+      }
+      const benched = {}; // url -> ms timestamp until which it is tried last
+      async function postJson(url, body) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), CONFIG.rpcTimeout);
+        try {
+          const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: ctl.signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.json();
+        } catch (e) {
+          throw new Error(e.name === "AbortError" ? "timeout" : e.message || "network error");
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      async function rpcPost(rpc, body) {
+        const isBenched = (u) => benched[u] > Date.now();
+        const urls = [rpc, ...(ALTERNATES[rpc] || [])];
+        let error;
+        for (const url of [...urls.filter((u) => !isBenched(u)), ...urls.filter(isBenched)]) {
+          try {
+            return await postJson(url, body);
+          } catch (e) {
+            error = e;
+            benched[url] = Date.now() + 60000;
+          }
+        }
+        throw error;
+      }
+
       async function rpcBatch(rpc, reqs) {
         if (!reqs.length) return [];
         const payload = reqs.map((r, i) => ({ jsonrpc: "2.0", id: i + 1, method: r.method, params: r.params }));
-        const res = await fetch(rpc, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload.length === 1 ? payload[0] : payload),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        let json = await res.json();
+        let json = await rpcPost(rpc, JSON.stringify(payload.length === 1 ? payload[0] : payload));
         if (!Array.isArray(json)) {
           if (payload.length === 1) json = [json];
           // Batch unsupported on this endpoint: fall back to one request per call.
@@ -623,8 +667,61 @@
         }
         return out;
       }
-      const ethCalls = (rpc, calls) =>
+      const directCalls = (rpc, calls) =>
         rpcMany(rpc, calls.map((c) => ({ method: "eth_call", params: [{ to: c.to, data: c.data }, "latest"] })));
+
+      // eth_calls bundled into Multicall3.aggregate3: one request per CONFIG.multicall.chunk
+      // calls, every call allowed to fail on its own. A bundle that does not come back
+      // (no Multicall3 on the chain, the node's gas cap, a token that eats the gas) is
+      // sent again as plain eth_calls, so the result is the same either way.
+      function encAggregate3(calls) {
+        const tuples = calls.map((c) => {
+          const data = c.data.replace(/^0x/, "");
+          return encAddress(c.to) + encUint(1) + encUint(0x60) + encUint(data.length / 2) + data.padEnd(Math.ceil(data.length / 64) * 64, "0");
+        });
+        let offset = calls.length * 32;
+        const heads = tuples.map((t) => {
+          const head = encUint(offset);
+          offset += t.length / 2;
+          return head;
+        });
+        return SEL.aggregate3 + encUint(0x20) + encUint(calls.length) + heads.join("") + tuples.join("");
+      }
+      function decAggregate3(hex, n) {
+        const d = hex.replace(/^0x/, "");
+        const uint = (pos) => Number(BigInt("0x" + d.slice(pos * 2, pos * 2 + 64)));
+        const array = uint(0);
+        if (uint(array) !== n) throw new Error("aggregate3: wrong result count");
+        const start = array + 32;
+        return Array.from({ length: n }, (_, i) => {
+          const tuple = start + uint(start + i * 32);
+          if (uint(tuple) !== 1) return { ok: false, error: "execution reverted" };
+          const bytes = tuple + uint(tuple + 32);
+          const value = d.slice((bytes + 32) * 2, (bytes + 32 + uint(bytes)) * 2);
+          if (value.length !== uint(bytes) * 2) throw new Error("aggregate3: truncated result");
+          return { ok: true, value: "0x" + value };
+        });
+      }
+      const noMulticall = new Set(); // endpoints whose chain answered without Multicall3 code
+      async function ethCalls(rpc, calls) {
+        const mc = CONFIG.multicall;
+        if (!mc || calls.length < 2 || noMulticall.has(rpc)) return directCalls(rpc, calls);
+        const parts = [];
+        for (let i = 0; i < calls.length; i += mc.chunk) parts.push(calls.slice(i, i + mc.chunk));
+        const out = await Promise.all(
+          parts.map(async (part) => {
+            try {
+              const [r] = await rpcBatch(rpc, [{ method: "eth_call", params: [{ to: mc.address, data: encAggregate3(part) }, "latest"] }]);
+              if (r.ok && r.value === "0x") noMulticall.add(rpc);
+              if (r.ok && r.value !== "0x") return decAggregate3(r.value, part.length);
+            } catch (e) {
+              /* fall through to plain calls */
+            }
+            return directCalls(rpc, part);
+          }),
+        );
+        return out.flat();
+      }
 
       async function getBlock(rpc, tag) {
         const [r] = await rpcMany(rpc, [{ method: "eth_getBlockByNumber", params: [typeof tag === "number" ? "0x" + tag.toString(16) : tag, false] }]);
@@ -948,21 +1045,44 @@
       // ---------------------------------------------------------------------
       // Token metadata (symbol, decimals), cached per network
       // ---------------------------------------------------------------------
+      // Symbol and decimals do not change: they are kept in localStorage, so a token is
+      // asked for once per browser. A failed read is shown as the short address and
+      // asked again on the next refresh.
       const tokenInfo = {}; // netKey -> address -> {symbol, decimals}
+      const TOKEN_STORE = STORAGE_KEY + ":tokens:";
+      function tokenCache(net) {
+        if (!tokenInfo[net.key]) {
+          let saved = {};
+          try {
+            saved = JSON.parse(localStorage.getItem(TOKEN_STORE + net.key) || "{}") || {};
+          } catch (e) {
+            /* blocked storage */
+          }
+          tokenInfo[net.key] = saved;
+        }
+        return tokenInfo[net.key];
+      }
       async function tokenMeta(net, rpc, addresses) {
-        const cache = (tokenInfo[net.key] = tokenInfo[net.key] || {});
+        const cache = tokenCache(net);
         cache[net.target.address.toLowerCase()] = { symbol: net.target.symbol, decimals: net.target.decimals };
         const missing = [...new Set(addresses.map((a) => a.toLowerCase()))].filter((a) => !cache[a]);
+        const guess = {}; // this call only
         if (missing.length) {
           const r = await ethCalls(rpc, missing.flatMap((a) => [{ to: a, data: SEL.decimals }, { to: a, data: SEL.symbol }]));
+          const has = (x) => x.ok && x.value && x.value.length > 2;
           missing.forEach((a, i) => {
-            cache[a] = {
-              decimals: r[2 * i].ok ? Number(decUint(r[2 * i].value)) : 18,
-              symbol: r[2 * i + 1].ok ? decString(r[2 * i + 1].value, short(a)) : short(a),
-            };
+            const [dec, sym] = [r[2 * i], r[2 * i + 1]];
+            const info = { decimals: has(dec) ? Number(decUint(dec.value)) : 18, symbol: has(sym) ? decString(sym.value, short(a)) : short(a) };
+            if (has(dec) && has(sym)) cache[a] = info;
+            else guess[a] = info;
           });
+          try {
+            localStorage.setItem(TOKEN_STORE + net.key, JSON.stringify(cache));
+          } catch (e) {
+            /* blocked or full storage: the cache lives for this page load */
+          }
         }
-        return (a) => cache[a.toLowerCase()] || { symbol: short(a), decimals: 18 };
+        return (a) => cache[a.toLowerCase()] || guess[a.toLowerCase()] || { symbol: short(a), decimals: 18 };
       }
 
       // ---------------------------------------------------------------------
@@ -999,40 +1119,97 @@
           .sort((a, b) => a.ts - b.ts);
       }
 
-      const eventCache = {}; // `${net.key}:${week}` -> {staged, takes}; past weeks are immutable
+      // Burner logs of a week, kept in memory and localStorage. A past week is scanned
+      // once; the current week is scanned once in full and then only from where the
+      // last scan stopped (five minutes of blocks are read again to cover a reorg).
+      const weekCache = {}; // `${net.key}:${week}:${burner}` -> {from, to, complete, logs}
+      const WEEK_STORE = STORAGE_KEY + ":week:v1:";
+      function readWeek(key) {
+        if (weekCache[key]) return weekCache[key];
+        try {
+          const entry = JSON.parse(localStorage.getItem(WEEK_STORE + key) || "null");
+          if (entry && Array.isArray(entry.logs)) return (weekCache[key] = entry);
+        } catch (e) {
+          /* blocked storage or a broken entry: scan again */
+        }
+        return null;
+      }
+      function writeWeek(key, entry) {
+        weekCache[key] = entry;
+        try {
+          localStorage.setItem(WEEK_STORE + key, JSON.stringify(entry));
+        } catch (e) {
+          /* blocked or full storage: the cache lives for this page load */
+        }
+      }
+      // Every collect of a token in COLLECT stages it again with the whole balance and the
+      // same window, so the last LotStaged of a token and window is the lot; the earlier
+      // ones are dropped (on Ethereum that is ~1500 events for ~220 lots).
+      function lastStagings(logs) {
+        const last = new Map();
+        logs.forEach((l, i) => {
+          if (l.t[0] === TOPIC.LotStaged) last.set(l.t[1] + l.d.slice(-128), i); // token + (start, end)
+        });
+        const keep = new Set(last.values());
+        return logs.filter((l, i) => l.t[0] !== TOPIC.LotStaged || keep.has(i));
+      }
       async function loadWeekEvents(net, rpc, week) {
-        const key = `${net.key}:${week}`;
-        const weekEnd = week + CONFIG.calendar.week;
-        const current = weekEnd > nowTs();
-        if (!current && eventCache[key]) return eventCache[key];
         const burner = net.contracts.settings.DutchAuctionBurner;
-        const latest = await getBlock(rpc, "latest");
-        const margin = Math.ceil(600 / net.blockTime); // ten minutes of blocks on each side
-        const from = Math.max(0, (await blockAtTime(rpc, week, latest, net.blockTime)) - margin);
-        const to = Math.min(latest.number, (await blockAtTime(rpc, weekEnd, latest, net.blockTime)) + margin);
-        const logs = await getLogs(logsRpcFor(net), burner, [[TOPIC.LotStaged, TOPIC.Taken]], from, to, logsSpanFor(net));
-        // timestamps of the blocks that carry events (few), then keep this week only
-        const blocks = [...new Set(logs.map((l) => l.blockNumber))];
-        const br = await rpcMany(rpc, blocks.map((b) => ({ method: "eth_getBlockByNumber", params: [b, false] })));
-        const tsOf = Object.fromEntries(blocks.map((b, i) => [b, br[i].ok && br[i].value ? Number(BigInt(br[i].value.timestamp)) : null]));
+        const key = `${net.key}:${week}:${burner.toLowerCase()}`;
+        const weekEnd = week + CONFIG.calendar.week;
+        let entry = readWeek(key);
+        if (!entry || !entry.complete) {
+          const logsRpc = logsRpcFor(net);
+          // the head of the endpoint that serves the logs: it can trail the one that serves the calls
+          const latest = await getBlock(logsRpc, "latest");
+          const current = weekEnd > latest.timestamp;
+          const margin = Math.ceil(600 / net.blockTime); // ten minutes of blocks on each side
+          const [from, end] = await Promise.all([
+            entry ? entry.from : blockAtTime(rpc, week, latest, net.blockTime).then((b) => Math.max(0, b - margin)),
+            current ? latest.number : blockAtTime(rpc, weekEnd, latest, net.blockTime).then((b) => Math.min(latest.number, b + margin)),
+          ]);
+          const scanFrom = entry ? Math.max(from, entry.to - Math.ceil(300 / net.blockTime)) : from;
+          const to = Math.max(end, scanFrom);
+          // one query for both events, or one per event where the endpoint serves a wide range only for a single topic
+          const events = [TOPIC.LotStaged, TOPIC.Taken];
+          const queries = net.logsPerTopic && logsRpc === net.logsRpc ? events.map((t) => [t]) : [[events]];
+          const found = await Promise.all(queries.map((topics) => getLogs(logsRpc, burner, topics, scanFrom, to, logsSpanFor(net))));
+          const fresh = found.flat().map((l) => ({
+            b: Number(BigInt(l.blockNumber)),
+            x: l.transactionHash,
+            i: Number(BigInt(l.logIndex)),
+            t: l.topics,
+            d: l.data,
+            ts: Number(BigInt(l.blockTimestamp || 0)) || null, // recent nodes put it in the log (arb1 answers 0x0)
+          }));
+          fresh.sort((a, b) => a.b - b.b || a.i - b.i);
+          // the other nodes: timestamps of the blocks that carry events (few), asked twice at most
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const blocks = [...new Set(fresh.filter((l) => l.ts === null).map((l) => l.b))];
+            if (!blocks.length) break;
+            const br = await rpcMany(rpc, blocks.map((b) => ({ method: "eth_getBlockByNumber", params: ["0x" + b.toString(16), false] })));
+            const tsOf = Object.fromEntries(blocks.map((b, i) => [b, br[i].ok && br[i].value ? Number(BigInt(br[i].value.timestamp)) : null]));
+            for (const l of fresh) if (l.ts === null) l.ts = tsOf[l.b];
+          }
+          if (fresh.some((l) => l.ts === null)) throw new Error("block timestamps of the events did not load");
+          entry = { from, to, complete: !current, logs: lastStagings((entry ? entry.logs.filter((l) => l.b < scanFrom) : []).concat(fresh)) };
+          writeWeek(key, entry);
+        }
         const staged = [];
         const takes = [];
-        for (const l of logs) {
-          const ts = tsOf[l.blockNumber];
-          if (ts === null || ts < week || ts >= weekEnd) continue;
-          const base = { ts, block: Number(BigInt(l.blockNumber)), tx: l.transactionHash, logIndex: Number(BigInt(l.logIndex)), token: decAddress(l.topics[1]) };
-          if (l.topics[0] === TOPIC.LotStaged) {
-            staged.push({ ...base, initial: decUint(l.data, 0), startTotal: decUint(l.data, 1), floorTotal: decUint(l.data, 2), start: Number(decUint(l.data, 3)), end: Number(decUint(l.data, 4)) });
+        for (const l of entry.logs) {
+          if (l.ts < week || l.ts >= weekEnd) continue;
+          const base = { ts: l.ts, block: l.b, tx: l.x, logIndex: l.i, token: decAddress(l.t[1]) };
+          if (l.t[0] === TOPIC.LotStaged) {
+            staged.push({ ...base, initial: decUint(l.d, 0), startTotal: decUint(l.d, 1), floorTotal: decUint(l.d, 2), start: Number(decUint(l.d, 3)), end: Number(decUint(l.d, 4)) });
           } else {
-            takes.push({ ...base, caller: decAddress(l.topics[2]), receiver: decAddress(l.data, 0), amountOut: decUint(l.data, 1), payment: decUint(l.data, 2), remaining: decUint(l.data, 3) });
+            takes.push({ ...base, caller: decAddress(l.t[2]), receiver: decAddress(l.d, 0), amountOut: decUint(l.d, 1), payment: decUint(l.d, 2), remaining: decUint(l.d, 3) });
           }
         }
         const byOrder = (a, b) => a.block - b.block || a.logIndex - b.logIndex;
         staged.sort(byOrder);
         takes.sort(byOrder);
-        const out = { staged, takes, from, to, latest: latest.number };
-        if (!current) eventCache[key] = out;
-        return out;
+        return { staged, takes, from: entry.from, to: entry.to };
       }
 
       // Live lot state for the current week (eth_call on the burner)
@@ -1078,6 +1255,7 @@
       }
 
       async function renderWeek(net, rpc) {
+        const seq = refreshSeq; // a newer refresh (another network or week) makes this render stale
         const week = state.week;
         const weekEnd = week + CONFIG.calendar.week;
         const current = weekEnd > nowTs();
@@ -1089,7 +1267,7 @@
         wkv.textContent = "";
         const stagedCell = kv(wkv, "Lots staged", "loading…");
         const fillsCell = kv(wkv, "Fills", "loading…");
-        const paidCell = kv(wkv, `${net.target.symbol} paid to FeeCollector`, "loading…");
+        const receivedCell = kv(wkv, `${net.target.symbol} received by FeeCollector`, "loading…");
 
         const lotsBody = $("lots");
         const takesBody = $("takes");
@@ -1100,17 +1278,19 @@
         try {
           ev = await loadWeekEvents(net, rpc, week);
         } catch (e) {
+          if (seq !== refreshSeq) return;
           note(lotsBody, "log query failed: " + e.message, "error", 5);
           note(takesBody, "log query failed: " + e.message, "error", 7);
-          stagedCell.textContent = fillsCell.textContent = paidCell.textContent = "-";
+          stagedCell.textContent = fillsCell.textContent = receivedCell.textContent = "-";
           return;
         }
+        if (seq !== refreshSeq) return;
         // CoW fills do not emit Taken (the settlement pulls through ERC-1271), so they come from the orderbook
         const fills = [...ev.takes, ...(await cowFills(net, week, weekEnd))].sort((a, b) => a.ts - b.ts);
         const tokens = [...new Set([...ev.staged, ...fills].map((x) => x.token.toLowerCase()))];
         state.weekTokens = current ? [...new Set(ev.staged.map((s) => s.token.toLowerCase()))] : [];
-        const meta = await tokenMeta(net, rpc, tokens);
-        const live = current && tokens.length ? await loadLiveLots(net, rpc, tokens) : {};
+        const [meta, live] = await Promise.all([tokenMeta(net, rpc, tokens), current && tokens.length ? loadLiveLots(net, rpc, tokens) : {}]);
+        if (seq !== refreshSeq) return;
         const td_ = net.target.decimals;
         const tsym = net.target.symbol;
         const perToken = (payment, amount, dec) => (amount > 0n ? toNum(payment, td_) / toNum(amount, dec) : null);
@@ -1122,13 +1302,13 @@
           ? "Window " + windows.map((w) => `${fmtDMH(w.start)} → ${fmtDMH(w.end)}`).join(", ") + ` ${tzLabel()}`
           : "";
 
-        // --- lots: one row per LotStaged (a restage in the same week makes a second row) ---
-        // Sorted by what the lot brought in (the target paid), the biggest first; the lots
+        // --- lots: one row per lot (a restage with another window in the same week makes a second row) ---
+        // Sorted by what the lot brought in (the target received), the biggest first; the lots
         // still on offer follow. A lot is small when it brought under CONFIG.lots.min target
         // and what is left of it asks under that too: the curve only falls, so an unsold
         // remainder is worth less than its current ask. Small lots and the rows past
         // CONFIG.lots.rows are folded behind "show all"; nothing but the chain is read.
-        let totalPaid = 0n;
+        let totalReceived = 0n;
         let soldOut = 0;
         const minRaw = (BigInt(Math.round(CONFIG.lots.min * 100)) * 10n ** BigInt(td_)) / 100n;
         const now = nowTs();
@@ -1138,29 +1318,29 @@
           const next = ev.staged.find((o) => o.token === s.token && (o.block > s.block || (o.block === s.block && o.logIndex > s.logIndex)));
           const takes = fills.filter((t) => t.token.toLowerCase() === s.token.toLowerCase() && t.ts >= s.ts && (!next || t.ts < next.ts));
           const sold = takes.reduce((a, t) => a + t.amountOut, 0n);
-          const paid = takes.reduce((a, t) => a + t.payment, 0n);
-          totalPaid += paid;
+          const received = takes.reduce((a, t) => a + t.payment, 0n);
+          totalReceived += received;
           if (s.initial > 0n && sold >= s.initial) soldOut++;
           const l = live[s.token.toLowerCase()];
           const active = !!(l && l.available > 0n && now >= s.start && now < s.end && !next);
           // what the auction asks for the rest right now, raw target units (price(): raw want per 1e18 raw token units)
           const ask = active && l.price ? (BigInt(l.price) * l.available) / 10n ** 18n : 0n;
-          return { s, symbol, decimals, next, takes, sold, paid, l, active, ask, small: paid < minRaw && (!active || ask < minRaw) };
+          return { s, symbol, decimals, next, takes, sold, received, l, active, ask, small: received < minRaw && (!active || ask < minRaw) };
         });
         lots.sort((a, b) =>
-          a.paid === b.paid ? Number(b.active) - Number(a.active) || String(a.symbol).localeCompare(String(b.symbol)) : a.paid > b.paid ? -1 : 1,
+          a.received === b.received ? Number(b.active) - Number(a.active) || String(a.symbol).localeCompare(String(b.symbol)) : a.received > b.received ? -1 : 1,
         );
         const big = lots.filter((x) => !x.small);
         const shown = state.lotsAll ? lots : big.slice(0, CONFIG.lots.rows);
         lotsBody.textContent = "";
-        for (const { s, symbol, decimals, next, takes, sold, paid, l, active } of shown) {
+        for (const { s, symbol, decimals, next, takes, sold, received, l, active } of shown) {
           const row = lotsBody.appendChild(document.createElement("tr"));
           const tokenCell = td(row, addr(net.explorer, s.token, symbol));
           tokenCell.title = `staged ${fmtTs(s.ts)} ${tzLabel()}`;
           const soldCell = td(row, `${fmtUnits(sold, decimals)} / ${fmtUnits(s.initial, decimals)}`, "num");
           if (s.initial > 0n && sold >= s.initial) soldCell.classList.add("good");
-          td(row, `${fmtUnits(paid, td_, 2)} ${tsym}`, "num");
-          td(row, `${fmtPrice(perToken(paid, sold, decimals))} (${takes.length})`, "num");
+          td(row, `${fmtUnits(received, td_, 2)} ${tsym}`, "num");
+          td(row, `${fmtPrice(perToken(received, sold, decimals))} (${takes.length})`, "num");
           // live column (hidden on past weeks)
           const liveCell = td(row, "-", "num live");
           if (active && l.price) {
@@ -1187,17 +1367,18 @@
           a.onclick = (e) => {
             e.preventDefault();
             state.lotsAll = !state.lotsAll;
-            renderWeek(net, rpc);
+            renderWeek(net, rpc); // rebuilds the week card: its epoch and balance rows are read again
+            loadWeekState(net, rpc);
           };
           cell.append(a);
         }
         if (!ev.staged.length) note(lotsBody, `no lots staged in this week (burner logs ${ev.from} → ${ev.to})`, undefined, 5);
         $("lots-totals").textContent = ev.staged.length
-          ? `${ev.staged.length} lots staged, ${soldOut} sold out, ${fills.length} fills (${ev.takes.length} takes, ${fills.length - ev.takes.length} CoW), ${fmtUnits(totalPaid, td_, 2)} ${tsym} paid. Blocks ${ev.from} → ${ev.to}.`
+          ? `${ev.staged.length} lots staged, ${soldOut} sold out, ${fills.length} fills (${ev.takes.length} takes, ${fills.length - ev.takes.length} CoW), ${fmtUnits(totalReceived, td_, 2)} ${tsym} received. Blocks ${ev.from} → ${ev.to}.`
           : "";
         stagedCell.textContent = String(ev.staged.length);
         fillsCell.textContent = String(fills.length);
-        paidCell.textContent = `${fmtUnits(totalPaid, td_, 2)} ${tsym}`;
+        receivedCell.textContent = `${fmtUnits(totalReceived, td_, 2)} ${tsym}`;
 
         // --- takes ---
         takesBody.textContent = "";
@@ -1607,9 +1788,8 @@
         $("stage-line").textContent = "";
         stageLoadedFor = null;
         configLoadedFor = null;
-        // the week card is rebuilt by renderWeek; the epoch/balance rows are appended after it
-        await renderWeek(net, rpc).catch(() => {});
-        const jobs = [loadWeekState(net, rpc), loadOrders(net, rpc)];
+        // renderWeek rebuilds the week card before its first request; the epoch/balance rows are appended to it
+        const jobs = [renderWeek(net, rpc), loadWeekState(net, rpc), loadOrders(net, rpc)];
         if ($("config-panel").open) jobs.push(loadConfig(net, rpc));
         await Promise.allSettled(jobs);
         if (seq === refreshSeq) $("last-refreshed").textContent = fmtTs(nowTs()) + " " + tzLabel();
