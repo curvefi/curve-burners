@@ -95,6 +95,7 @@ def enforcedOptions(_eid: uint32, _msg_type: uint16) -> Bytes[256]:
 @view
 def quoteSend(_send_param: SendParam, _pay_in_lz_token: bool) -> MessagingFee:
     assert self.peers[_send_param.dstEid] != empty(bytes32), "NoPeer"
+    assert _send_param.to != empty(bytes32), "InvalidRecipient"  # as frxUSD OFT 1.2.0
     return MessagingFee(nativeFee=self.native_fee, lzTokenFee=0)
 
 

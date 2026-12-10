@@ -190,7 +190,8 @@ def _quote(amount: uint256) -> uint256:
     amount = self._remove_dust(amount)
     assert amount > 0, "Dust amount"
 
-    fee: MessagingFee = staticcall OFT_CONTRACT.quoteSend(self._send_param(empty(bytes32), amount), False)
+    # The fee does not depend on the receiver, but some OFTs refuse a zero one
+    fee: MessagingFee = staticcall OFT_CONTRACT.quoteSend(self._send_param(convert(self, bytes32), amount), False)
     return fee.nativeFee
 
 
