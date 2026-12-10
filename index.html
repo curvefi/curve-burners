@@ -265,6 +265,13 @@
       // { name, address }: the key is the label, the name is the link text);
       // contracts.collection = where fees sit before they reach the FeeCollector;
       // contracts.known = addresses to name in tables without listing them.
+      // The networks of the unified stack (2026-12-07: the same FeeCollector, burner,
+      // registry and AuctionTaker address everywhere) are one row each in ROLLOUT below.
+      // Optional per network: lotsMin (a lot under this many target units is folded away,
+      // for a target that is not a dollar), targetDigits (decimals shown for target amounts, 2 by default), multicall (Multicall3 at another address),
+      // scanOffset / scanEnd (seconds into the fee week before and after which the burner
+      // emits nothing: the log scan covers only what is between them), logsFallback (the
+      // endpoints that stand in for `logsRpc`; by default every endpoint of the network).
       // ---------------------------------------------------------------------
       const CONFIG = {
         // Lots table: rows shown before 'show all', and the size (target units) under which a lot is folded away.
@@ -293,6 +300,18 @@
             gnosis: "https://lb.drpc.org/ogrpc?network=gnosis&dkey=${key}",
             arbitrum: "https://lb.drpc.org/ogrpc?network=arbitrum&dkey=${key}",
             base: "https://lb.drpc.org/ogrpc?network=base&dkey=${key}",
+            optimism: "https://lb.drpc.org/ogrpc?network=optimism&dkey=${key}",
+            ink: "https://lb.drpc.org/ogrpc?network=ink&dkey=${key}",
+            unichain: "https://lb.drpc.org/ogrpc?network=unichain&dkey=${key}",
+            "x-layer": "https://lb.drpc.org/ogrpc?network=xlayer&dkey=${key}",
+            monad: "https://lb.drpc.org/ogrpc?network=monad-mainnet&dkey=${key}",
+            plume: "https://lb.drpc.org/ogrpc?network=plume&dkey=${key}",
+            celo: "https://lb.drpc.org/ogrpc?network=celo&dkey=${key}",
+            taiko: "https://lb.drpc.org/ogrpc?network=taiko&dkey=${key}",
+            sonic: "https://lb.drpc.org/ogrpc?network=sonic&dkey=${key}",
+            xdc: "https://lb.drpc.org/ogrpc?network=xdc&dkey=${key}",
+            avalanche: "https://lb.drpc.org/ogrpc?network=avalanche&dkey=${key}",
+            hyperliquid: "https://lb.drpc.org/ogrpc?network=hyperliquid&dkey=${key}",
             logsSpan: 100,
           },
           ankr: {
@@ -311,6 +330,14 @@
             gnosis: "https://gnosis-mainnet.g.alchemy.com/v2/${key}",
             arbitrum: "https://arb-mainnet.g.alchemy.com/v2/${key}",
             base: "https://base-mainnet.g.alchemy.com/v2/${key}",
+            optimism: "https://opt-mainnet.g.alchemy.com/v2/${key}",
+            unichain: "https://unichain-mainnet.g.alchemy.com/v2/${key}",
+            "x-layer": "https://xlayer-mainnet.g.alchemy.com/v2/${key}",
+            monad: "https://monad-mainnet.g.alchemy.com/v2/${key}",
+            celo: "https://celo-mainnet.g.alchemy.com/v2/${key}",
+            sonic: "https://sonic-mainnet.g.alchemy.com/v2/${key}",
+            avalanche: "https://avax-mainnet.g.alchemy.com/v2/${key}",
+            hyperliquid: "https://hyperliquid-mainnet.g.alchemy.com/v2/${key}",
             logsSpan: 2000,
           },
         },
@@ -482,6 +509,112 @@
         ],
       };
 
+      // ---------------------------------------------------------------------
+      // The unified stack: the same contracts on every network, so a network is its node,
+      // its explorer, its target and its bridger. `rpc` serves the calls, `logsRpc` (when
+      // set) the eth_getLogs of the week in spans of `logsRange` blocks; all of them
+      // answer a browser without a key (checked 2026-12-07). The publicnode endpoints refuse
+      // eth_getLogs older than a few hours ("archive requests"), so they serve calls only;
+      // the Tenderly public gateways serve the whole week in one request. Lots are staged in COLLECT
+      // and sold in EXCHANGE, so the log scan covers these two days only (`scanOffset`, `scanEnd`).
+      // ---------------------------------------------------------------------
+      const ROLLOUT_CONTRACTS = {
+        FeeCollector: "0xfa90598760799C98139622cebe409fd4FB51271A",
+        Hooker: "0xa37188505348D5665f907bb88C5517ef849d9984",
+        DutchAuctionBurner: "0x10d2aB3ea911b5E009a030C105cc2c69d0bf9fbd",
+        AdapterRegistry: "0x3e035816f7C14759dF8ec7c7C1E255f344Dd58f0",
+        AuctionTaker: "0x39DDd7e755e895b7bF6B7AA464450529069797C8",
+      };
+      const ROLLOUT_COW_ADAPTER = "0x24eCbe10bd5419B652e20388335984065D4F9a44";
+      const ROLLOUT_BRIDGERS = {
+        cctp2: { name: "CCTPV2Bridger", address: "0x2dea1f544Fd5d8aAf667Ef8b0DD0Ea8C0908aFca" },
+        lzoft: { name: "LZOFTBridger", address: "0xB001d74AFf22147a91f07eBC08a5ca40C6e5f059" },
+        lzgas: { name: "LZOFTGasTokenBridger", address: "0x14fFCF63c905c3cdd5d460f2Cf32a9a52cf97B7D" },
+      };
+      const USDC = (address) => ({ address, symbol: "USDC", decimals: 6 });
+      // key, name, chainId, rpc, [fallback], logsRpc, logsRange, blockTime, explorer, cow slug, target, bridger, extras
+      const ROLLOUT = [
+        ["optimism", "Optimism", 10, "https://optimism-rpc.publicnode.com", ["https://mainnet.optimism.io"], "https://optimism.gateway.tenderly.co", 1000000, 2, "https://optimistic.etherscan.io", null,
+          { address: "0xC52D7F23a2e460248Db6eE192Cb23dD12bDDCbf6", symbol: "crvUSD", decimals: 18 }, { name: "OptimismBridger", address: "0x5dFAFdA4D5B26bE0e99e6A8C6B1eB97eD99B9bD3" }],
+        ["plasma", "Plasma", 9745, "https://rpc.plasma.to", [], "https://plasma.gateway.tenderly.co", 1000000, 1, "https://plasmascan.to", "plasma",
+          { address: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", symbol: "USDT0", decimals: 6 }, "lzoft"],
+        ["ink", "Ink", 57073, "https://rpc-gel.inkonchain.com", ["https://rpc-qnd.inkonchain.com"], "https://ink.gateway.tenderly.co", 1000000, 1, "https://explorer.inkonchain.com", "ink",
+          USDC("0x2D270e6886d130D724215A266106e6832161EAEd"), "cctp2"],
+        ["unichain", "Unichain", 130, "https://mainnet.unichain.org", ["https://unichain-rpc.publicnode.com"], "https://unichain.gateway.tenderly.co", 1000000, 1, "https://uniscan.xyz", null,
+          USDC("0x078D782b760474a361dDA0AF3839290b0EF57AD6"), "cctp2"],
+        // rpc.xlayer.tech serves 100 blocks of logs a request; no keyless node serves more than 1000
+        ["x-layer", "X Layer", 196, "https://rpc.xlayer.tech", ["https://xlayerrpc.okx.com"], "https://xlayer-mainnet.rpc.sentio.xyz", 1000, 1, "https://www.oklink.com/xlayer", null,
+          { address: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", symbol: "USD₮0", decimals: 6 }, "lzoft"],
+        // rpc.monad.xyz serves 100 blocks of logs a request, rpc2 10000
+        ["monad", "Monad", 143, "https://rpc.monad.xyz", [], "https://rpc2.monad.xyz", 10000, 0.4, "https://monadscan.com", null,
+          USDC("0x754704Bc059F8C67012fEd69BC8A327a5aafb603"), "cctp2"],
+        ["plume", "Plume", 98866, "https://rpc.plume.org", [], null, 1000000, 0.4, "https://explorer.plume.org", null,
+          USDC("0x222365EF19F7947e5484218551B56bb3965Aa7aF"), "cctp2"],
+        // the target is the WETH of the native bridge: amounts are in ETH, not dollars
+        ["celo", "Celo", 42220, "https://forno.celo.org", ["https://celo-rpc.publicnode.com"], "https://celo.gateway.tenderly.co", 1000000, 1, "https://celoscan.io", null,
+          { address: "0xD221812de1BD094f35587EE8E174B07B6167D9Af", symbol: "WETH", decimals: 18 }, { name: "OptimismBridger", address: "0xE14238B2eB989b175A6D984b5aC3648B42CdBcCB" }, { lotsMin: 0.0035, targetDigits: 5 }],
+        ["taiko", "Taiko", 167000, "https://rpc.taiko.xyz", ["https://rpc.mainnet.taiko.xyz"], "https://taiko-mainnet.gateway.tenderly.co", 1000000, 2, "https://taikoscan.io", null,
+          USDC("0x07d83526730c7438048D55A4fc0b850e2aaB6f0b"), { name: "TaikoBridger", address: "0x8AA99C280Eb5Af16AA00D8915fEcaA478D52bF80" }],
+        ["sonic", "Sonic", 146, "https://rpc.soniclabs.com", ["https://sonic-rpc.publicnode.com"], null, 1000000, 1.4, "https://sonicscan.org", null,
+          USDC("0x29219dd400f2Bf60E5a23d13Be72B486D4038894"), "cctp2"],
+        // no Multicall3 at the canonical address on XDC: the chain's own deployment
+        ["xdc", "XDC", 50, "https://rpc.xinfin.network", ["https://rpc1.xinfin.network", "https://earpc.xinfin.network"], null, 200000, 2.6, "https://xdcscan.com", null,
+          USDC("0xfA2958CB79b0491CC627c1557F441eF849Ca8eb1"), "cctp2", { multicall: "0x0B1795ccA8E4eC4df02346a082df54D437F8D9aF" }],
+        // ten blocks a second: a day is 850k blocks
+        ["robinhood", "Robinhood", 4663, "https://rpc.mainnet.chain.robinhood.com", ["https://robinhood-rpc.publicnode.com"], null, 100000, 0.1, "https://robinhoodchain.blockscout.com", "robinhood",
+          { address: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168", symbol: "USDG", decimals: 6 }, "lzoft"],
+        ["avalanche", "Avalanche", 43114, "https://avalanche-c-chain-rpc.publicnode.com", ["https://api.avax.network/ext/bc/C/rpc"], "https://avalanche.gateway.tenderly.co", 1000000, 0.9, "https://snowscan.xyz", "avalanche",
+          USDC("0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E"), "cctp2", { cowExplorer: "avax" }],
+        // the node serves 500 blocks of logs a request, Sentio's public one 1000: the first scan of a week is ~200 requests
+        ["etherlink", "Etherlink", 42793, "https://node.mainnet.etherlink.com", [], "https://etherlink.rpc.sentio.xyz", 1000, 0.9, "https://explorer.etherlink.com", null,
+          USDC("0x796Ea11Fa2dD751eD01b53C372fFDB4AAa8f00F9"), { name: "LZWrappedTokenBridger", address: "0x4A1a77D592aC33C4FA2e8715E7F667B73b4Ab728" }, { logsFallback: ["https://node.mainnet.etherlink.com"] }],
+        // rpc.hyperliquid.xyz serves 100 blocks of logs and 100 requests a minute
+        ["hyperliquid", "HyperEVM", 999, "https://rpc.hyperliquid.xyz/evm", ["https://rpc.hypurrscan.io"], "https://rpc.hyperlend.finance", 200000, 1, "https://hyperevmscan.io", null,
+          { address: "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", symbol: "USD₮0", decimals: 6 }, "lzoft", { logsFallback: ["https://rpc.hypurrscan.io"] }],
+        // the stack that takes over on Base when the FeeCollector above is retired; publicnode caps the range at 50000
+        ["base-usdc", "Base (new stack)", 8453, "https://base-rpc.publicnode.com", ["https://base.drpc.org", "https://mainnet.base.org"], null, 50000, 2, "https://basescan.org", "base",
+          USDC("0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"), "cctp2"],
+        // the target is cbBTC: amounts are in BTC, not dollars; the node serves 1000 blocks of logs a request
+        ["tac", "TAC", 239, "https://rpc.tac.build", [], null, 1000, 1.6, "https://explorer.tac.build", null,
+          { address: "0x7048c9e4aBD0cf0219E95a17A8C6908dfC4f0Ee4", symbol: "cbBTC", decimals: 8 }, "lzoft", { lotsMin: 0.0001, targetDigits: 6 }],
+        ["mantle", "Mantle", 5000, "https://rpc.mantle.xyz", ["https://mantle-rpc.publicnode.com"], "https://mantle.gateway.tenderly.co", 1000000, 2, "https://mantlescan.xyz", null,
+          { address: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", symbol: "USDT0", decimals: 6 }, "lzoft"],
+        // USDC is the gas coin; no keyless node serves more than 10000 blocks of logs
+        ["arc", "Arc", 5042, "https://arc-rpc.publicnode.com", [], null, 10000, 0.5, "https://explorer.arc.io", null,
+          USDC("0x3600000000000000000000000000000000000000"), "cctp2"],
+        // USDT0 is the gas coin
+        ["stable", "Stable", 988, "https://rpc.stable.xyz", [], "https://stable.gateway.tenderly.co", 1000000, 0.7, "https://stablescan.xyz", null,
+          { address: "0x779Ded0c9e1022225f8E0630b35a9b54bE713736", symbol: "USDT0", decimals: 6 }, "lzgas"],
+        // frxUSD goes to the FeeCollector on Fraxtal, not to Ethereum; publicnode caps the range at 50000
+        ["bsc", "BNB Chain", 56, "https://bsc-rpc.publicnode.com", ["https://bsc.drpc.org"], null, 50000, 0.45, "https://bscscan.com", "bnb",
+          { address: "0x80Eede496655FB9047dd39d9f418d5483ED600df", symbol: "frxUSD", decimals: 18 }, "lzoft"],
+      ];
+      for (const [key, name, chainId, rpc, fallback, logsRpc, logsRange, blockTime, explorer, cow, target, bridger, extras] of ROLLOUT) {
+        CONFIG.networks.push({
+          key,
+          name,
+          chainId,
+          rpc,
+          fallback,
+          ...(logsRpc ? { logsRpc } : {}),
+          explorer,
+          cow, // CoW orderbook chain slug where the registry has the CowAdapter; null = native take only
+          since: 1796601600, // deployed 2026-12-07
+          logsRange,
+          blockTime,
+          scanOffset: 4 * 86400,
+          scanEnd: 6 * 86400,
+          logsFallback: [], // a logs endpoint that fails is reported, not replaced by one with a hundredth of its range
+          target,
+          contracts: {
+            settings: { ...ROLLOUT_CONTRACTS, Bridger: ROLLOUT_BRIDGERS[bridger] || bridger },
+            collection: {},
+            known: cow ? { CowAdapter: ROLLOUT_COW_ADAPTER } : {},
+          },
+          ...(extras || {}),
+        });
+      }
+
       // 4-byte selectors, precomputed (keccak256 of the signature).
       const SEL = {
         // FeeCollector
@@ -587,6 +720,7 @@
       for (const net of CONFIG.networks) {
         const all = [...new Set([net.rpc, net.logsRpc, ...(net.fallback || [])].filter(Boolean))];
         for (const url of all) ALTERNATES[url] = all.filter((x) => x !== url);
+        if (net.logsRpc && net.logsFallback) ALTERNATES[net.logsRpc] = net.logsFallback.filter((x) => x !== net.logsRpc);
       }
       const benched = {}; // url -> ms timestamp until which it is tried last
       async function postJson(url, body) {
@@ -611,6 +745,15 @@
             return await postJson(url, body);
           } catch (e) {
             error = e;
+            if (e.message === "HTTP 429") {
+              // a rate limit passes: wait once before the endpoint is given up for a minute
+              await new Promise((r) => setTimeout(r, 1500));
+              try {
+                return await postJson(url, body);
+              } catch (e2) {
+                error = e2;
+              }
+            }
             benched[url] = Date.now() + 60000;
           }
         }
@@ -704,7 +847,7 @@
       }
       const noMulticall = new Set(); // endpoints whose chain answered without Multicall3 code
       async function ethCalls(rpc, calls) {
-        const mc = CONFIG.multicall;
+        const mc = CONFIG.multicall && { ...CONFIG.multicall, address: (state.net && state.net.multicall) || CONFIG.multicall.address };
         if (!mc || calls.length < 2 || noMulticall.has(rpc)) return directCalls(rpc, calls);
         const parts = [];
         for (let i = 0; i < calls.length; i += mc.chunk) parts.push(calls.slice(i, i + mc.chunk));
@@ -983,7 +1126,7 @@
         return weeks; // newest first
       }
       function readHash() {
-        const m = location.hash.match(/^#([a-z]+)(?:\/(\d{4}-\d{2}-\d{2}))?$/);
+        const m = location.hash.match(/^#([a-z-]+)(?:\/(\d{4}-\d{2}-\d{2}))?$/);
         const net = CONFIG.networks.find((n) => n.key === (m ? m[1] : loadSettings().network)) || CONFIG.networks[0];
         let week = epochWeekAt(nowTs());
         if (m && m[2]) {
@@ -1163,10 +1306,11 @@
           // the head of the endpoint that serves the logs: it can trail the one that serves the calls
           const latest = await getBlock(logsRpc, "latest");
           const current = weekEnd > latest.timestamp;
+          const scanEnd = net.scanEnd ? week + net.scanEnd : weekEnd; // the burner emits nothing after it
           const margin = Math.ceil(600 / net.blockTime); // ten minutes of blocks on each side
           const [from, end] = await Promise.all([
-            entry ? entry.from : blockAtTime(rpc, week, latest, net.blockTime).then((b) => Math.max(0, b - margin)),
-            current ? latest.number : blockAtTime(rpc, weekEnd, latest, net.blockTime).then((b) => Math.min(latest.number, b + margin)),
+            entry ? entry.from : blockAtTime(rpc, week + (net.scanOffset || 0), latest, net.blockTime).then((b) => Math.max(0, b - margin)),
+            scanEnd > latest.timestamp ? latest.number : blockAtTime(rpc, scanEnd, latest, net.blockTime).then((b) => Math.min(latest.number, b + margin)),
           ]);
           const scanFrom = entry ? Math.max(from, entry.to - Math.ceil(300 / net.blockTime)) : from;
           const to = Math.max(end, scanFrom);
@@ -1310,7 +1454,8 @@
         // CONFIG.lots.rows are folded behind "show all"; nothing but the chain is read.
         let totalReceived = 0n;
         let soldOut = 0;
-        const minRaw = (BigInt(Math.round(CONFIG.lots.min * 100)) * 10n ** BigInt(td_)) / 100n;
+        const lotsMin = net.lotsMin ?? CONFIG.lots.min;
+        const minRaw = (BigInt(Math.round(lotsMin * 10000)) * 10n ** BigInt(td_)) / 10000n;
         const now = nowTs();
         const lots = ev.staged.map((s) => {
           const { symbol, decimals } = meta(s.token);
@@ -1339,7 +1484,7 @@
           tokenCell.title = `staged ${fmtTs(s.ts)} ${tzLabel()}`;
           const soldCell = td(row, `${fmtUnits(sold, decimals)} / ${fmtUnits(s.initial, decimals)}`, "num");
           if (s.initial > 0n && sold >= s.initial) soldCell.classList.add("good");
-          td(row, `${fmtUnits(received, td_, 2)} ${tsym}`, "num");
+          td(row, `${fmtUnits(received, td_, net.targetDigits ?? 2)} ${tsym}`, "num");
           td(row, `${fmtPrice(perToken(received, sold, decimals))} (${takes.length})`, "num");
           // live column (hidden on past weeks)
           const liveCell = td(row, "-", "num live");
@@ -1358,7 +1503,7 @@
           if (!state.lotsAll) {
             const rest = lots.filter((x) => !shown.includes(x));
             cell.append(
-              `${rest.length} more lots not shown: ${lots.length - big.length} under ${CONFIG.lots.min} ${tsym}, ${rest.filter((x) => x.active).length} still on offer · `,
+              `${rest.length} more lots not shown: ${lots.length - big.length} under ${lotsMin} ${tsym}, ${rest.filter((x) => x.active).length} still on offer · `,
             );
           }
           const a = document.createElement("a");
@@ -1374,11 +1519,11 @@
         }
         if (!ev.staged.length) note(lotsBody, `no lots staged in this week (burner logs ${ev.from} → ${ev.to})`, undefined, 5);
         $("lots-totals").textContent = ev.staged.length
-          ? `${ev.staged.length} lots staged, ${soldOut} sold out, ${fills.length} fills (${ev.takes.length} takes, ${fills.length - ev.takes.length} CoW), ${fmtUnits(totalReceived, td_, 2)} ${tsym} received. Blocks ${ev.from} → ${ev.to}.`
+          ? `${ev.staged.length} lots staged, ${soldOut} sold out, ${fills.length} fills (${ev.takes.length} takes, ${fills.length - ev.takes.length} CoW), ${fmtUnits(totalReceived, td_, net.targetDigits ?? 2)} ${tsym} received. Blocks ${ev.from} → ${ev.to}.`
           : "";
         stagedCell.textContent = String(ev.staged.length);
         fillsCell.textContent = String(fills.length);
-        receivedCell.textContent = `${fmtUnits(totalReceived, td_, 2)} ${tsym}`;
+        receivedCell.textContent = `${fmtUnits(totalReceived, td_, net.targetDigits ?? 2)} ${tsym}`;
 
         // --- takes ---
         takesBody.textContent = "";
@@ -1388,7 +1533,7 @@
           td(row, fmtTs(t.ts));
           td(row, addr(net.explorer, t.token, symbol));
           td(row, fmtUnits(t.amountOut, decimals), "num");
-          td(row, `${fmtUnits(t.payment, td_, 2)} ${tsym}`, "num");
+          td(row, `${fmtUnits(t.payment, td_, net.targetDigits ?? 2)} ${tsym}`, "num");
           td(row, fmtPrice(perToken(t.payment, t.amountOut, decimals)), "num");
           if (t.cow) {
             td(row, "CoW solver");
@@ -1427,7 +1572,7 @@
           return name === local ? name : `${name} (client calendar says ${local}!)`;
         });
         fill(kv(wkv, `${net.target.symbol} in FeeCollector / burner`), firstErr(r[1], r[2]), () =>
-          [r[1], r[2]].map((x) => fmtUnits(decUint(x.value), net.target.decimals, 2)).join(" / ")
+          [r[1], r[2]].map((x) => fmtUnits(decUint(x.value), net.target.decimals, net.targetDigits ?? 2)).join(" / ")
         );
       }
 
@@ -1513,7 +1658,7 @@
           return span;
         });
         fill(kv(dl, "Start → floor per full lot"), firstErr(r[2], r[3]), () =>
-          `${fmtUnits(decUint(r[2].value), d, 2)} → ${fmtUnits(decUint(r[3].value), d, 2)} ${net.target.symbol}`
+          `${fmtUnits(decUint(r[2].value), d, net.targetDigits ?? 2)} → ${fmtUnits(decUint(r[3].value), d, net.targetDigits ?? 2)} ${net.target.symbol}`
         );
         fill(kv(dl, "Step / auction length"), firstErr(r[4], r[5]), () =>
           `${decUint(r[4].value)} s / ${fmtDuration(Number(decUint(r[5].value)))}`
